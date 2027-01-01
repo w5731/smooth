@@ -1357,7 +1357,7 @@ impl App {
             let full = wins::fullscreen(wins::foreground());
             for s in self.screens.iter().filter(|s| full != Some(s.m.id)) {
                 // A tray app's own popup must be free to appear over Quick settings.
-                if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) && !wins::floating_over(s.input, s.m.id, s.area(&self.st)) {
                     s.raise();
                 }
             }

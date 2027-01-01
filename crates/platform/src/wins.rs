@@ -809,6 +809,20 @@ fn is_bubble(h: HWND) -> bool {
         GetWindowRect(h, &mut r).is_ok() && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() && bubble_size(r, m.rcMonitor)
     }
 }
+/// A floating control (for example QQ's recording timer) can have its own taskbar
+/// button. Switching apps should leave it above both the bar and its click target.
+pub fn floating_over(input: isize, monitor: isize, area: (i32, i32, i32, i32)) -> bool {
+    let style = |w| WINDOW_EX_STYLE(unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32);
+    if !style(hwnd(input)).contains(WS_EX_TOPMOST) {
+        return false;
+    }
+    let previous = |w: &HWND| unsafe { GetWindow(*w, GW_HWNDPREV).ok() };
+    // As in `above`, the order can change while we walk it.
+    std::iter::successors(previous(&hwnd(input)), previous).take(1000).any(|w| {
+        let ex = style(w);
+        ex.contains(WS_EX_TOPMOST) && !click_through(ex) && unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() } && is_bubble(w) && reaches(id(w), monitor, area)
+    })
+}
 /// Hide it, if it is still what it was. Explorer shows it again by itself the next time, whether we are there or not.
 pub fn hide_bubble(h: isize) {
     let h = hwnd(h);
@@ -1129,6 +1143,23 @@ mod tests {
         assert!(!bubble_size(screen, screen), "Task View");
         assert!(!bubble_size(RECT { left: 2200, top: 300, right: 3500, bottom: 700 }, screen), "Alt+Tab");
         assert!(!bubble_size(RECT::default(), screen));
+    }
+    #[test]
+    fn switching_apps_leaves_a_floating_control_over_the_bar() {
+        let make = |ex| unsafe { CreateWindowExW(ex | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP, 40, 40, 120, 30, None, None, None, None).unwrap() };
+        let bar = make(WS_EX_TOOLWINDOW);
+        let timer = make(WS_EX_APPWINDOW);
+        let over = |area| floating_over(id(bar), monitor_of(id(bar)), area);
+        let strip = (0, 50, 800, 90);
+        unsafe {
+            let _ = ShowWindow(timer, SW_SHOWNOACTIVATE);
+            assert!(over(strip));
+            assert!(!over((0, 90, 800, 130)), "clear of the bar");
+            let _ = ShowWindow(timer, SW_HIDE);
+            assert!(!over(strip), "recording finished");
+            let _ = DestroyWindow(timer);
+            let _ = DestroyWindow(bar);
+        }
     }
     #[test]
     fn what_lies_over_the_bar_does_not_move_it() {
