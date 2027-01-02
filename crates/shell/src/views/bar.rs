@@ -491,10 +491,27 @@ pub fn status(st: &State) -> Vec<String> {
     symbols(st).iter().filter_map(words).collect()
 }
 
-/// The pinned icons, and how many of them a screen has room for. Without the arrow one place is for the number of the others.
+/// Without the arrow one place is for the number of the others.
+fn visible_pins(st: &State, ctx: Ctx, count: usize) -> usize {
+    let slots = ((st.cfg.bar.edge.turn((ctx.w, ctx.h)).0 * 0.18 / 32.0) as usize).max(2);
+    if count > slots && !st.cfg.bar.tray_arrow {
+        slots - 1
+    } else {
+        count.min(slots)
+    }
+}
+
+/// The last visible slot after insertion, even when the tray is already full.
+pub fn tray_end(st: &State, ctx: Ctx, key: &str) -> Option<String> {
+    let mut pins = st.tray_pins();
+    pins.retain(|i| st.tray[*i].pin_key != key);
+    let last = visible_pins(st, ctx, pins.len() + 1) - 1;
+    pins.get(last).map(|i| st.tray[*i].pin_key.clone())
+}
+
 fn pinned_tray(st: &State, ctx: Ctx) -> (Vec<usize>, usize) {
-    let (pins, slots) = (st.tray_pins(), ((st.cfg.bar.edge.turn((ctx.w, ctx.h)).0 * 0.18 / 32.0) as usize).max(2));
-    let visible = if pins.len() > slots && !st.cfg.bar.tray_arrow { slots - 1 } else { pins.len().min(slots) };
+    let pins = st.tray_pins();
+    let visible = visible_pins(st, ctx, pins.len());
     (pins, visible)
 }
 /// What is behind the arrow.
@@ -538,6 +555,9 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
                 Edge::Left => g::RIGHT,
                 Edge::Right => g::LEFT,
             };
+            if ui.st.tray_drag.as_ref().is_some_and(|d| d.to == smooth_core::config::TrayDrop::Arrow) {
+                ui.p.fill(q, 9.0, ui.c.track);
+            }
             ui.p.icon(way, q, 11.0, ui.c.dim);
             ui.spot(q, tr("In the background"), 11.0, Act::Toggle(What::Widget(Island::Tray))).alt = Act::Open(What::Quick(Quick::Tray));
         });

@@ -291,6 +291,26 @@ pub struct Overlay {
     out: bool,
 }
 
+/// Hit test in the tray's own coordinates. The arrow is a separate target from the first pin.
+fn tray_on_bar(st: &State, ctx: Ctx, spots: &[Spot], at: (f32, f32), key: &str, pinned: bool) -> TrayDrop {
+    let along = |p| st.cfg.bar.edge.turn(p).0 * if layout::mirrored(st) { -1.0 } else { 1.0 };
+    let pos = along(at);
+    if pinned && spots.iter().any(|p| matches!(p.act, Act::Toggle(What::Widget(Island::Tray))) && p.r.contains(at.0, at.1)) {
+        // Coming back from outside or from the panel, the slot has already closed.
+        // Restoring it would move the arrow just before the mouse-up hit test.
+        return match st.tray_drag.as_ref().map(|d| &d.to) {
+            Some(TrayDrop::Out | TrayDrop::Among(_)) => TrayDrop::Out,
+            _ => TrayDrop::Arrow,
+        };
+    }
+    let mut pins = spots.iter().filter_map(|p| Some((p.drag.as_ref()?, along(p.r.center_point())))).filter(|(k, _)| *k != key).peekable();
+    if pinned && pins.peek().is_none() {
+        return TrayDrop::Keep;
+    }
+    let before = pins.find(|(_, centre)| *centre > pos).map(|(k, _)| k.clone());
+    TrayDrop::Pin(before.or_else(|| views::bar::tray_end(st, ctx, key)))
+}
+
 impl Overlay {
     /// `covered`: something is full screen there, so it starts out of sight. `game`: as after `vanish`.
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor, covered: bool, game: bool) -> Result<Overlay> {
@@ -1128,23 +1148,26 @@ impl Overlay {
         let panels = [&self.menu, &self.sheet, &self.pop].into_iter().flatten().chain(self.bar.iter().map(|b| &b.1).filter(|s| !matches!(s.what, What::Island(_))));
         if let Some(s) = panels.into_iter().find(|s| s.rect.contains(x, y)) {
             let over = s.page.out.spots.iter().find(|p| p.drag.is_some() && p.r.inset(-2.0, -2.0).offset(s.rect.x, s.rect.y).contains(x, y));
-            return over.and_then(|p| p.drag.clone()).map_or(TrayDrop::Keep, TrayDrop::Among);
+            if let Some(k) = over.and_then(|p| p.drag.clone()) {
+                return TrayDrop::Among(k);
+            }
+            return if pinned && s.what == What::Widget(Island::Tray) { TrayDrop::Out } else { TrayDrop::Keep };
         }
         let islands = self.bar.iter().filter(|b| self.side.shows(b.0) && matches!(b.1.what, What::Island(_))).map(|b| b.1.rect);
         let Some(all) = islands.reduce(|a, r| rect(a.x.min(r.x), a.y.min(r.y), a.right().max(r.right()) - a.x.min(r.x), a.bottom().max(r.bottom()) - a.y.min(r.y))) else { return TrayDrop::Keep };
         if !all.inset(-12.0, -12.0).contains(x, y) {
             return if pinned { TrayDrop::Out } else { TrayDrop::Keep };
         }
-        let others: Vec<&String> = st.cfg.bar.tray_pins.iter().filter(|k| *k != key && st.tray.iter().any(|t| t.available() && t.pin_key == **k)).collect();
-        // Without pins there is no place of their own yet, so the whole bar takes it.
-        if others.is_empty() {
-            return if pinned { TrayDrop::Keep } else { TrayDrop::Pin(None) };
+        let tray = self.surface(Slot::Bar(Island::Tray));
+        if let Some(s) = tray.filter(|s| s.what == What::Island(Island::Tray) && s.rect.inset(-14.0, -14.0).contains(x, y)) {
+            return tray_on_bar(st, self.ctx, &s.page.out.spots, (x - s.rect.x, y - s.rect.y), key, pinned);
         }
-        let Some(tray) = self.surface(Slot::Bar(Island::Tray)).filter(|s| s.rect.inset(-14.0, -14.0).contains(x, y)) else { return TrayDrop::Keep };
-        // The gap for the one on the pointer does not count.
-        let along = |p: (f32, f32)| self.edge.turn(p).0 * if layout::mirrored(st) { -1.0 } else { 1.0 };
-        let centres = tray.page.out.spots.iter().filter_map(|p| Some((p.drag.as_ref()?, along(p.r.offset(tray.rect.x, tray.rect.y).center_point())))).filter(|p| p.0 != key);
-        TrayDrop::Pin(centres.filter(|p| p.1 > along((x, y))).map(|p| p.0.clone()).next())
+        // Without visible pins, or while the tray itself has grown into a panel, drop anywhere on the bar.
+        let expanded = tray.is_some_and(|s| s.what == What::Widget(Island::Tray));
+        if !pinned && (expanded || !st.tray.iter().any(|t| t.available() && t.pin_key != key && st.cfg.bar.tray_pins.contains(&t.pin_key))) {
+            return TrayDrop::Pin(views::bar::tray_end(st, self.ctx, key));
+        }
+        TrayDrop::Keep
     }
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
@@ -1593,6 +1616,60 @@ fn pixels(r: Rect, scale: f32, (x, y): (i32, i32)) -> Option<[i16; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dropping_on_the_arrow_unpins_without_moving_the_target() {
+        use crate::ui::tests::{screen, state, Easel};
+        let (mut st, ctx, easel) = (state(), screen(1080.0), Easel::new());
+        st.cfg.bar.tray_arrow = true;
+        for name in ["chat", "mail", "game"] {
+            let mut icon = smooth_platform::tray::Icon::default();
+            icon.pin_key = name.into();
+            icon.image = Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+            st.tray.push(icon);
+        }
+        let draw = |st: &State| {
+            let size = views::bar::size(st, &easel.gfx.shared, ctx, Island::Tray);
+            easel.draw(st, ctx, size, |ui| views::bar::draw(ui, Island::Tray)).spots
+        };
+        for edge in Edge::ALL.iter().copied() {
+            for rtl in [false, true] {
+                st.rtl = rtl;
+                st.cfg.bar.edge = edge;
+                st.cfg.bar.tray_pins = vec!["chat".into(), "mail".into()];
+                let spots = draw(&st);
+                let arrow = spots.iter().find(|p| matches!(p.act, Act::Toggle(What::Widget(Island::Tray)))).unwrap().r.center_point();
+                let to = tray_on_bar(&st, ctx, &spots, arrow, "mail", true);
+                assert_eq!(to, TrayDrop::Arrow);
+                st.tray_drag = Some(TrayDrag { key: "mail".into(), pinned: true, to });
+                assert_eq!(st.tray_pins(), [0, 1]);
+                assert_eq!(tray_on_bar(&st, ctx, &draw(&st), arrow, "mail", true), TrayDrop::Arrow);
+                // Moving off the bar first has already shrunk it by one slot.
+                st.tray_drag.as_mut().unwrap().to = TrayDrop::Out;
+                let shrunk = draw(&st);
+                let arrow = shrunk.iter().find(|p| matches!(p.act, Act::Toggle(What::Widget(Island::Tray)))).unwrap().r.center_point();
+                let back = tray_on_bar(&st, ctx, &shrunk, arrow, "mail", true);
+                st.tray_drag.as_mut().unwrap().to = back;
+                assert_eq!(st.tray_pins(), [0]);
+                assert_eq!(tray_on_bar(&st, ctx, &draw(&st), arrow, "mail", true), TrayDrop::Out);
+                st.tray_drag.take().unwrap().pins(&mut st.cfg.bar);
+                assert_eq!(st.cfg.bar.tray_pins, ["chat"]);
+                let before_first = |st: &State, key, pinned| {
+                    let spots = draw(st);
+                    let first = spots.iter().find(|p| p.drag.is_some()).unwrap().r;
+                    let (along, across) = edge.turn(first.center_point());
+                    let at = edge.turn((along + if layout::mirrored(st) { 5.0 } else { -5.0 }, across));
+                    tray_on_bar(st, ctx, &spots, at, key, pinned)
+                };
+                let pin = before_first(&st, "mail", false);
+                st.cfg.bar.drop_tray("mail", &pin);
+                assert_eq!(st.cfg.bar.tray_pins, ["mail", "chat"]);
+                let reorder = before_first(&st, "chat", true);
+                st.cfg.bar.drop_tray("chat", &reorder);
+                assert_eq!(st.cfg.bar.tray_pins, ["chat", "mail"]);
+            }
+        }
+    }
+
     #[test]
     fn an_icon_has_a_place_on_the_desktop() {
         let icon = rect(300.0, 20.0, 24.0, 24.0);

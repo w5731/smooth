@@ -395,6 +395,15 @@ mod tests {
         st.cfg.bar.toggle_tray_pin("app:chat:2");
         let others = bar::other_tray(&st, ctx);
         assert!(!others.contains(&0) && others.contains(&1) && others.contains(&29));
+        // The last visible slot, even when dragging back from a panel that covers the pins.
+        let key = st.tray[1].pin_key.clone();
+        let before = bar::tray_end(&st, ctx, &key);
+        assert!(before.is_some());
+        st.tray_drag = Some(crate::state::TrayDrag { key: key.clone(), pinned: false, to: smooth_core::config::TrayDrop::Pin(before.clone()) });
+        assert!(!bar::other_tray(&st, ctx).contains(&1));
+        assert_eq!(bar::tray_end(&st, ctx, &key), before);
+        st.tray_drag.take().unwrap().pins(&mut st.cfg.bar);
+        assert!(!bar::other_tray(&st, ctx).contains(&1));
         st.cfg.bar.tray_pins.clear();
         assert_eq!(bar::other_tray(&st, ctx).len(), 30);
         assert!(bar::size(&st, &sh, ctx, Island::Tray).0 > 0.0);

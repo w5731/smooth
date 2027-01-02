@@ -1249,7 +1249,8 @@ impl State {
     /// The pinned tray icons, as they would be if the one on the pointer were let go now.
     pub fn tray_pins(&self) -> Vec<usize> {
         let mut bar = std::borrow::Cow::Borrowed(&self.cfg.bar);
-        if let Some(d) = self.tray_drag.as_ref().filter(|d| d.to != TrayDrop::Keep) {
+        // Shrinking the bar on hover would move the arrow away from the pointer before release.
+        if let Some(d) = self.tray_drag.as_ref().filter(|d| !matches!(d.to, TrayDrop::Keep | TrayDrop::Arrow)) {
             d.pins(bar.to_mut());
         }
         let of = |key: &String| (0..self.tray.len()).filter(|i| self.tray[*i].available() && self.tray[*i].pin_key == *key).collect::<Vec<_>>();

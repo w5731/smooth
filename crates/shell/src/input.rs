@@ -244,7 +244,8 @@ impl App {
                         self.feel(n, slot, place, None);
                         self.point(n, None);
                         self.grab = Grab::Tray;
-                        self.st.tray_drag = Some(TrayDrag { key, pinned: slot == Slot::Bar(Island::Tray), to: TrayDrop::Keep });
+                        let pinned = slot == Slot::Bar(Island::Tray) && self.is_island(n, slot);
+                        self.st.tray_drag = Some(TrayDrag { key, pinned, to: TrayDrop::Keep });
                         self.dirty |= topic::TRAY;
                         self.drag_tray();
                     }
@@ -753,7 +754,7 @@ impl App {
                 }
                 self.feel(n, slot, place, Some((x, y)));
                 // Next to its icons the island of the tray is taken itself. What is below them is the edge of the screen and counts as the icon.
-                let beside = slot == Slot::Bar(Island::Tray) && r.contains(x, y) && !r.center(24.0, 24.0).contains(x, y);
+                let beside = slot == Slot::Bar(Island::Tray) && self.is_island(n, slot) && r.contains(x, y) && !r.center(24.0, 24.0).contains(x, y);
                 let drag = spot.drag.clone().filter(|_| !beside);
                 let pin = match &spot.act {
                     Act::StartTile(tile) => Some(tile.clone()),
@@ -790,7 +791,8 @@ impl App {
     fn release(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         // A fast drag can arrive as a press and a release without an intervening move.
-        if matches!(self.grab, Grab::Window | Grab::Tray | Grab::Start { .. } | Grab::Press { pin: Some(_), button: Button::Left, .. }) {
+        let tray_press = matches!(self.grab, Grab::Press { slot, drag: Some(_), button: Button::Left, .. } if slot != Slot::Bar(Island::Apps));
+        if tray_press || matches!(self.grab, Grab::Window | Grab::Tray | Grab::Start { .. } | Grab::Press { pin: Some(_), button: Button::Left, .. }) {
             self.moved(h, sx, sy);
         }
         let (x, y) = self.screens[n].desktop_point(sx, sy);
