@@ -801,12 +801,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         events.push((post.clone(), Event::Balloon { hwnd, title: r.title.clone(), body: r.info.clone(), icon }));
                     }
                 });
+                // Publish this notification before asking the window, which can deliver another notification.
+                for (p, e) in events {
+                    p(e);
+                }
                 // Ask the window only outside the borrow: SendMessageTimeout can deliver messages here.
                 if let Some((key, hwnd)) = fallback {
                     if let Some(p) = crate::wins::icon(hwnd) {
                         let found = HOST.with_borrow_mut(|host| {
                             let host = host.as_mut()?;
-                            let icon = host.icons.iter_mut().find(|i| i.pin_key == key && i.image.is_none())?;
+                            let icon = host.icons.iter_mut().find(|i| i.pin_key == key && i.hwnd == hwnd && i.image.is_none())?;
                             icon.image = Some(p.into());
                             Some((host.post.clone(), host.icons.clone()))
                         });
@@ -814,9 +818,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                             p(Event::Icons(icons));
                         }
                     }
-                }
-                for (p, e) in events {
-                    p(e);
                 }
                 call(ask);
                 ok
