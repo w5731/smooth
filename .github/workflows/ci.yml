@@ -163,7 +163,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if git rev-parse --verify --quiet "refs/tags/$TAG" > /dev/null; then
-            test "$(git rev-list -n1 "refs/tags/$TAG")" = "$GITHUB_SHA"
+            # Merging a tagged PR changes the commit ID, even with identical sources.
+            git diff --exit-code --stat "refs/tags/$TAG" "$GITHUB_SHA"
           fi
           if gh release view "$TAG" > /dev/null 2>&1; then
             echo "$TAG already exists"
