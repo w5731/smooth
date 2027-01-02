@@ -296,7 +296,12 @@ fn tray_on_bar(st: &State, spots: &[Spot], at: (f32, f32), key: &str, pinned: bo
     let along = |p| st.cfg.bar.edge.turn(p).0 * if layout::mirrored(st) { -1.0 } else { 1.0 };
     let pos = along(at);
     if pinned && spots.iter().any(|p| matches!(p.act, Act::Toggle(What::Widget(Island::Tray))) && p.r.contains(at.0, at.1)) {
-        return TrayDrop::Arrow;
+        // Coming back from outside or from the panel, the slot has already closed.
+        // Restoring it would move the arrow just before the mouse-up hit test.
+        return match st.tray_drag.as_ref().map(|d| &d.to) {
+            Some(TrayDrop::Out | TrayDrop::Among(_)) => TrayDrop::Out,
+            _ => TrayDrop::Arrow,
+        };
     }
     let mut pins = spots.iter().filter_map(|p| Some((p.drag.as_ref()?, along(p.r.center_point())))).filter(|(k, _)| *k != key).peekable();
     if pinned && pins.peek().is_none() {
@@ -1637,6 +1642,14 @@ mod tests {
                 st.tray_drag = Some(TrayDrag { key: "mail".into(), pinned: true, to });
                 assert_eq!(st.tray_pins(), [0, 1]);
                 assert_eq!(tray_on_bar(&st, &draw(&st), arrow, "mail", true), TrayDrop::Arrow);
+                // Moving off the bar first has already shrunk it by one slot.
+                st.tray_drag.as_mut().unwrap().to = TrayDrop::Out;
+                let shrunk = draw(&st);
+                let arrow = shrunk.iter().find(|p| matches!(p.act, Act::Toggle(What::Widget(Island::Tray)))).unwrap().r.center_point();
+                let back = tray_on_bar(&st, &shrunk, arrow, "mail", true);
+                st.tray_drag.as_mut().unwrap().to = back;
+                assert_eq!(st.tray_pins(), [0]);
+                assert_eq!(tray_on_bar(&st, &draw(&st), arrow, "mail", true), TrayDrop::Out);
                 st.tray_drag.take().unwrap().pins(&mut st.cfg.bar);
                 assert_eq!(st.cfg.bar.tray_pins, ["chat"]);
                 let before_first = |st: &State, key, pinned| {
