@@ -292,7 +292,7 @@ pub struct Overlay {
 }
 
 /// Hit test in the tray's own coordinates. The arrow is a separate target from the first pin.
-fn tray_on_bar(st: &State, spots: &[Spot], at: (f32, f32), key: &str, pinned: bool) -> TrayDrop {
+fn tray_on_bar(st: &State, ctx: Ctx, spots: &[Spot], at: (f32, f32), key: &str, pinned: bool) -> TrayDrop {
     let along = |p| st.cfg.bar.edge.turn(p).0 * if layout::mirrored(st) { -1.0 } else { 1.0 };
     let pos = along(at);
     if pinned && spots.iter().any(|p| matches!(p.act, Act::Toggle(What::Widget(Island::Tray))) && p.r.contains(at.0, at.1)) {
@@ -307,7 +307,8 @@ fn tray_on_bar(st: &State, spots: &[Spot], at: (f32, f32), key: &str, pinned: bo
     if pinned && pins.peek().is_none() {
         return TrayDrop::Keep;
     }
-    TrayDrop::Pin(pins.find(|(_, centre)| *centre > pos).map(|(k, _)| k.clone()))
+    let before = pins.find(|(_, centre)| *centre > pos).map(|(k, _)| k.clone());
+    TrayDrop::Pin(before.or_else(|| views::bar::tray_end(st, ctx, key)))
 }
 
 impl Overlay {
@@ -1159,12 +1160,12 @@ impl Overlay {
         }
         let tray = self.surface(Slot::Bar(Island::Tray));
         if let Some(s) = tray.filter(|s| s.what == What::Island(Island::Tray) && s.rect.inset(-14.0, -14.0).contains(x, y)) {
-            return tray_on_bar(st, &s.page.out.spots, (x - s.rect.x, y - s.rect.y), key, pinned);
+            return tray_on_bar(st, self.ctx, &s.page.out.spots, (x - s.rect.x, y - s.rect.y), key, pinned);
         }
         // Without visible pins, or while the tray itself has grown into a panel, drop anywhere on the bar.
         let expanded = tray.is_some_and(|s| s.what == What::Widget(Island::Tray));
         if !pinned && (expanded || !st.tray.iter().any(|t| t.available() && t.pin_key != key && st.cfg.bar.tray_pins.contains(&t.pin_key))) {
-            return TrayDrop::Pin(None);
+            return TrayDrop::Pin(views::bar::tray_end(st, self.ctx, key));
         }
         TrayDrop::Keep
     }
@@ -1637,19 +1638,19 @@ mod tests {
                 st.cfg.bar.tray_pins = vec!["chat".into(), "mail".into()];
                 let spots = draw(&st);
                 let arrow = spots.iter().find(|p| matches!(p.act, Act::Toggle(What::Widget(Island::Tray)))).unwrap().r.center_point();
-                let to = tray_on_bar(&st, &spots, arrow, "mail", true);
+                let to = tray_on_bar(&st, ctx, &spots, arrow, "mail", true);
                 assert_eq!(to, TrayDrop::Arrow);
                 st.tray_drag = Some(TrayDrag { key: "mail".into(), pinned: true, to });
                 assert_eq!(st.tray_pins(), [0, 1]);
-                assert_eq!(tray_on_bar(&st, &draw(&st), arrow, "mail", true), TrayDrop::Arrow);
+                assert_eq!(tray_on_bar(&st, ctx, &draw(&st), arrow, "mail", true), TrayDrop::Arrow);
                 // Moving off the bar first has already shrunk it by one slot.
                 st.tray_drag.as_mut().unwrap().to = TrayDrop::Out;
                 let shrunk = draw(&st);
                 let arrow = shrunk.iter().find(|p| matches!(p.act, Act::Toggle(What::Widget(Island::Tray)))).unwrap().r.center_point();
-                let back = tray_on_bar(&st, &shrunk, arrow, "mail", true);
+                let back = tray_on_bar(&st, ctx, &shrunk, arrow, "mail", true);
                 st.tray_drag.as_mut().unwrap().to = back;
                 assert_eq!(st.tray_pins(), [0]);
-                assert_eq!(tray_on_bar(&st, &draw(&st), arrow, "mail", true), TrayDrop::Out);
+                assert_eq!(tray_on_bar(&st, ctx, &draw(&st), arrow, "mail", true), TrayDrop::Out);
                 st.tray_drag.take().unwrap().pins(&mut st.cfg.bar);
                 assert_eq!(st.cfg.bar.tray_pins, ["chat"]);
                 let before_first = |st: &State, key, pinned| {
@@ -1657,7 +1658,7 @@ mod tests {
                     let first = spots.iter().find(|p| p.drag.is_some()).unwrap().r;
                     let (along, across) = edge.turn(first.center_point());
                     let at = edge.turn((along + if layout::mirrored(st) { 5.0 } else { -5.0 }, across));
-                    tray_on_bar(st, &spots, at, key, pinned)
+                    tray_on_bar(st, ctx, &spots, at, key, pinned)
                 };
                 let pin = before_first(&st, "mail", false);
                 st.cfg.bar.drop_tray("mail", &pin);
