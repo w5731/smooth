@@ -233,22 +233,26 @@ fn same_audio_app(session_exe: &str, target_exe: &str) -> bool {
     false
 }
 
+fn add_session(out: &mut Vec<Session>, s: Session) {
+    let Some(group) = out.iter_mut().find(|o| same_audio_app(&o.exe, &s.exe)) else {
+        out.push(s);
+        return;
+    };
+    // Prefer the level of an unmuted session, then an active session.
+    if (s.muted, !s.playing) < (group.muted, !group.playing) {
+        group.volume = s.volume;
+    }
+    group.muted &= s.muted;
+    group.playing |= s.playing;
+}
+
 fn all_sessions(e: &IMMDeviceEnumerator) -> Vec<Session> {
     let mut out: Vec<Session> = vec![];
     for d in render_devices(e) {
         for (c, v, exe) in controls(&d).unwrap_or_default() {
             unsafe {
                 let s = Session { exe, volume: v.GetMasterVolume().unwrap_or(1.0), muted: v.GetMute().is_ok_and(|m| m.as_bool()), playing: c.GetState().is_ok_and(|st| st == AudioSessionStateActive) };
-                match out.iter_mut().find(|o| same_audio_app(&o.exe, &s.exe)) {
-                    Some(o) => {
-                        if s.playing && !o.playing {
-                            o.volume = s.volume;
-                            o.muted = s.muted;
-                        }
-                        o.playing |= s.playing;
-                    }
-                    None => out.push(s),
-                }
+                add_session(&mut out, s);
             }
         }
     }
@@ -782,5 +786,17 @@ mod tests {
         assert!(same_audio_app(a, b));
         assert!(!same_audio_app(a, other));
         assert!(!same_audio_app(r"C:\Apps\player.exe", r"C:\Apps\other.exe"));
+    }
+    #[test]
+    fn one_unmuted_session_keeps_the_store_app_unmuted() {
+        let muted = Session { exe: r"C:\Program Files\WindowsApps\Music\Music.exe".into(), volume: 0.9, muted: true, playing: true };
+        let audible = Session { exe: r"C:\Program Files\WindowsApps\Music\Player.exe".into(), volume: 0.4, muted: false, playing: true };
+        for (first, other) in [(muted.clone(), audible.clone()), (audible.clone(), muted.clone())] {
+            let mut rows = vec![first];
+            add_session(&mut rows, other);
+            assert_eq!(rows.len(), 1);
+            assert!(!rows[0].muted);
+            assert_eq!(rows[0].volume, audible.volume);
+        }
     }
 }
