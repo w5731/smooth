@@ -69,6 +69,8 @@ pub enum Tick {
     Windows,
     /// Is anything covering a screen?
     Look,
+    /// Explorer may not have a taskbar yet at sign-in.
+    Explorer,
     Cover,
     /// The room for windows has changed.
     Rooms,
@@ -452,7 +454,6 @@ impl App {
         st.contrast = util::contrast();
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
-        st.autostart = crate::install::autostart();
         st.installed = crate::install::installed();
         media::quiet(&st.cfg.pill.quiet);
         let to = Services {
@@ -580,6 +581,9 @@ impl App {
         // in build would queue a strip helper per screen ahead of that request.
         a.take_over();
         // Everything else arrives while the bar is already there.
+        if !run.trial && !run.hands_off {
+            util::thread("startup", crate::install::mend_autostart);
+        }
         a.banners();
         wins::watch(a.link.post(Msg::Windows));
         wins::watch_xbox(a.link.post(Msg::Xbox));
@@ -1012,6 +1016,7 @@ impl App {
                 }
                 self.after(Tick::Look, self.pause());
             }
+            Tick::Explorer => self.take_bar(),
             Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
             Tick::Peek => self.peek_now(),
@@ -1357,7 +1362,7 @@ impl App {
             let full = wins::fullscreen(wins::foreground());
             for s in self.screens.iter().filter(|s| full != Some(s.m.id)) {
                 // A tray app's own popup must be free to appear over Quick settings.
-                if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) && !wins::floating_over(s.input, s.m.id, s.area(&self.st)) {
                     s.raise();
                 }
             }
@@ -1673,6 +1678,11 @@ impl App {
             }
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
+            Msg::RetryTaskbar => {
+                if self.failed < GIVE_BACK && st.cfg.general.replace_taskbar {
+                    self.after(Tick::Explorer, 250);
+                }
+            }
             Msg::Numbers(n) => {
                 st.numbers = n;
                 self.dirty |= topic::APPS;
@@ -2133,6 +2143,7 @@ impl App {
             self.failed += 1;
             if self.failed == GIVE_BACK && !self.run.trial {
                 // Nothing to show, so nobody should have to do without the real one.
+                self.cancel(Tick::Explorer);
                 keys::stop();
                 tray::stop();
                 taskbar::give_back(Duration::ZERO);
@@ -2269,14 +2280,29 @@ impl App {
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
         self.take_keys();
+        self.take_bar();
+    }
+
+    fn take_bar(&mut self) {
+        self.cancel(Tick::Explorer);
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         if on && g.replace_taskbar {
-            taskbar::hide();
+            // Do not create our Shell_TrayWnd or save Explorer's settings before its own tray exists.
+            if taskbar::main_bar() == 0 {
+                self.after(Tick::Explorer, 250);
+                return;
+            }
+            let link = self.link.clone();
+            taskbar::hide(move || link.send(Msg::RetryTaskbar));
             self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.
             taskbar::finish(Duration::from_millis(300));
-            tray::start(self.link.post(Msg::Tray));
+            if taskbar::main_bar() != 0 {
+                tray::start(self.link.post(Msg::Tray));
+            } else {
+                self.after(Tick::Explorer, 250);
+            }
         } else if on {
             tray::stop();
             self.tray_hover.end();
@@ -2835,6 +2861,7 @@ impl App {
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }
+            What::Welcome(2) => self.st.autostart = crate::install::autostart(),
             What::Settings(_) => {
                 self.st.drafts.remove(&Field::Find);
                 let c = &self.st.cfg;

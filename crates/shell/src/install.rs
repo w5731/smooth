@@ -1,6 +1,9 @@
 //! Everything written outside the data folder: starting with Windows, the installed copy, and
 //! the connection to Claude Code. All of it belongs to the current user and can be undone.
+mod logon;
+
 use crate::win::{call, Call};
+use logon::Logon;
 use smooth_core::i18n::{pair, tr};
 use smooth_core::store::write_atomic;
 use smooth_core::APP;
@@ -9,6 +12,7 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 use windows::core::{w, Error, HSTRING};
 use windows::Win32::Foundation::E_FAIL;
@@ -36,25 +40,86 @@ fn starts(entry: &str) -> bool {
     let there = |p: &str| Path::new(p).is_file();
     there(&smooth_core::removal::split(entry, there).0)
 }
+fn disabled() -> bool {
+    util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0))
+}
+
+// The background repair and the switch in Settings must not undo one another.
+static STARTUP: Mutex<()> = Mutex::new(());
+
 pub fn autostart() -> bool {
-    let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
-    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| starts(&e))
-}
-/// The copy that was to start with Windows is gone or lies elsewhere now: then it is this one. Another copy that is
-/// still there was chosen, and stays.
-pub fn mend_autostart() {
-    if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| !starts(&e)) {
-        let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()));
+    let _guard = STARTUP.lock().unwrap();
+    if let Some(entry) = util::reg_text(HKEY_CURRENT_USER, RUN, APP) {
+        return !disabled() && starts(&entry);
     }
+    matches!(Logon::connect().and_then(|task| task.current()), Ok(Some((path, true))) if path.is_file())
 }
-pub fn set_autostart(on: bool) -> Done {
+
+fn remove_run() -> Done {
+    util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+    if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
+        return Err(wrong("Could not remove Smooth's Windows startup entry"));
+    }
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
-    if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
-    } else {
-        util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
-        Ok(())
+    Ok(())
+}
+
+fn use_task(task: &Logon, path: &Path) -> Done {
+    task.register(path, true)?;
+    if let Err(e) = remove_run() {
+        task.remove()?;
+        return Err(e);
     }
+    Ok(())
+}
+
+fn can_migrate(entry: &str, off: bool, here: &Path) -> bool {
+    let (path, args) = smooth_core::removal::split(entry, |p| Path::new(p).is_file());
+    !off && args.is_empty() && Path::new(&path) == here
+}
+
+/// Repair a moved copy, but never take over another working copy or enable a disabled entry.
+pub fn mend_autostart() {
+    let _guard = STARTUP.lock().unwrap();
+    let here = exe();
+    if let Some(entry) = util::reg_text(HKEY_CURRENT_USER, RUN, APP) {
+        let migrate = if starts(&entry) { can_migrate(&entry, disabled(), &here) } else { set_run(&here).is_ok() && !disabled() };
+        if migrate {
+            let _ = Logon::connect().and_then(|task| use_task(&task, &here));
+        }
+        return;
+    }
+    let Ok(task) = Logon::connect() else { return };
+    if let Ok(Some((path, true))) = task.current() {
+        if !path.is_file() {
+            let _ = task.register(&here, true);
+        }
+    }
+}
+
+fn set_run(path: &Path) -> Done {
+    util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", path.display()))
+}
+
+pub fn set_autostart(on: bool) -> Done {
+    let _guard = STARTUP.lock().unwrap();
+    if !on {
+        // Uninstall also comes here on PCs where Task Scheduler has never been available.
+        if let Ok(task) = Logon::connect() {
+            task.remove()?;
+        }
+        return remove_run();
+    }
+    let here = exe();
+    if let Ok(task) = Logon::connect() {
+        if use_task(&task, &here).is_ok() {
+            return Ok(());
+        }
+    }
+    // Task Scheduler may be unavailable or restricted by policy.
+    set_run(&here)?;
+    util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+    Ok(())
 }
 
 fn folder(var: &str, rest: &str) -> PathBuf {
@@ -102,7 +167,7 @@ pub fn install() -> Done {
     let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
     for (k, v) in [
         ("DisplayName", APP),
-        ("DisplayVersion", env!("CARGO_PKG_VERSION")),
+        ("DisplayVersion", &smooth_core::release::Version::own().to_string()),
         ("Publisher", env!("CARGO_PKG_AUTHORS")),
         ("DisplayIcon", &path),
         ("InstallLocation", &home().to_string_lossy()),
@@ -116,7 +181,11 @@ pub fn install() -> Done {
     if from != to {
         // From now on Windows starts the installed copy, not the downloaded one.
         if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
-            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
+            set_run(&to)?;
+        } else if let Ok(task) = Logon::connect() {
+            if let Some((_, enabled)) = task.current()? {
+                task.register(&to, enabled)?;
+            }
         }
         let spawn = |flags: u32| Command::new(&to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(flags).spawn();
         let base = CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0;
@@ -132,7 +201,7 @@ pub fn refresh() {
         return;
     }
     let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
-    let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion", env!("CARGO_PKG_VERSION"));
+    let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion", &smooth_core::release::Version::own().to_string());
     let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
 }
 
@@ -142,6 +211,7 @@ pub fn uninstall() -> Done {
     if ask(tr("Remove Smooth from this computer?"), MB_YESNO | MB_ICONQUESTION) != IDYES {
         return Ok(());
     }
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let to = home().join("smooth.exe");
     call(Call::Quit);
     std::thread::sleep(Duration::from_millis(1500));
@@ -328,9 +398,18 @@ pub fn claude_line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{copy, starts};
+    use super::{can_migrate, copy, starts};
     use std::path::Path;
 
+    #[test]
+    fn only_the_enabled_plain_run_entry_for_this_copy_moves_to_a_logon_task() {
+        let here = Path::new(r"C:\My Apps\smooth.exe");
+        let entry = format!("\"{}\"", here.display());
+        assert!(can_migrate(&entry, false, here));
+        assert!(!can_migrate(&entry, true, here));
+        assert!(!can_migrate(&entry, false, Path::new(r"D:\smooth.exe")));
+        assert!(!can_migrate(&format!("{entry} --try"), false, here));
+    }
     #[test]
     fn notices_that_the_copy_to_start_is_gone() {
         let here = std::env::current_exe().unwrap().display().to_string();

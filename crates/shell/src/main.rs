@@ -58,7 +58,7 @@ fn main() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     smooth_core::i18n::set_language(util::system_look().language);
     match first {
-        "" | "--try" => run(first == "--try"),
+        "" | "--try" | "--autostart" => run(first),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
                 eprintln!("{e}");
@@ -78,7 +78,7 @@ fn main() {
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
         "--claude-statusline" => install::claude_line(),
-        "--version" => println!("{} {}", smooth_core::APP, env!("CARGO_PKG_VERSION")),
+        "--version" => println!("{} {}", smooth_core::APP, smooth_core::release::Version::own()),
         "--help" | "-h" | "/?" => println!("{HELP}"),
         other => {
             eprintln!("unknown option: {other}\n{HELP}");
@@ -87,9 +87,15 @@ fn main() {
     }
 }
 
-fn run(trial: bool) {
+fn run(mode: &str) {
+    let trial = mode == "--try";
+    let logon = mode == "--autostart";
     let since = Instant::now();
     while !guard::alone() {
+        // A manual launch may have won the race at sign-in. Leave its settings closed.
+        if logon {
+            return;
+        }
         // One that is about to end no longer answers. Then this one takes its place.
         if win::call(win::Call::Show).is_some() || since.elapsed() > Duration::from_secs(5) {
             return;
@@ -103,13 +109,10 @@ fn run(trial: bool) {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);
         guard::start();
-        if !how.hands_off {
-            install::mend_autostart();
-        }
     }
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
-        let text = format!("{} {}\n{p}\n{}\n", smooth_core::APP, env!("CARGO_PKG_VERSION"), std::backtrace::Backtrace::force_capture());
+        let text = format!("{} {}\n{p}\n{}\n", smooth_core::APP, smooth_core::release::Version::own(), std::backtrace::Backtrace::force_capture());
         let _ = std::fs::write(util::data_dir().join("crash.txt"), text);
         before(p);
         panicked()

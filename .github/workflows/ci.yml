@@ -1,25 +1,82 @@
-name: ci
+name: Smooth
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
-  pull_request:
+    tags: ['v*-fork.*']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
-  # These replace the flags in .cargo/config.toml, so what is there is here too.
   RUSTFLAGS: -Dwarnings -Ctarget-feature=+crt-static
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      package: ${{ steps.version.outputs.package }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        name: Check the version against the base commit or tag
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          def version(commit=None):
+              def read(name):
+                  if commit:
+                      return subprocess.check_output(["git", "show", f"{commit}:{name}"], text=True)
+                  return Path(name).read_text()
+
+              upstream = tomllib.loads(read("Cargo.toml"))["workspace"]["package"]["version"]
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", upstream):
+                  raise SystemExit(f"Expected a stable x.y.z version, got {upstream}")
+              numbers = tuple(map(int, upstream.split(".")))
+              # The first fork release is based on a commit with only the upstream version.
+              if commit and not subprocess.check_output(["git", "ls-tree", commit, "--", "FORK_VERSION"]):
+                  return (*numbers, 0)
+              revision = read("FORK_VERSION").strip()
+              if not re.fullmatch("[1-9][0-9]*", revision) or int(revision) > 65535:
+                  raise SystemExit("FORK_VERSION must be an integer from 1 to 65535")
+              return (*numbers, int(revision))
+
+          current = version()
+          tag = "v{}.{}.{}-fork.{}".format(*current)
+          package = True
+          base = os.environ["BASE"]
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              if os.environ["GITHUB_REF_NAME"] != tag:
+                  raise SystemExit(f"Tag must match {tag}")
+          elif base and base != "0" * 40:
+              previous = version(base)
+              if current < previous:
+                  raise SystemExit("The version cannot go backwards")
+              package = current > previous
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tag={tag}", file=output)
+              print(f"package={str(package).lower()}", file=output)
+          PY
+
   check:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - uses: actions/cache@v4
         with:
@@ -32,23 +89,91 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --keep-going
       - run: cargo test --workspace --locked
 
-  release:
+  build:
+    needs: version
+    if: needs.version.outputs.package == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, arch: x64 }
-          - { os: windows-11-arm, arch: arm64 }
+          - { os: windows-latest, arch: x64, file: smooth.exe }
+          - { os: windows-11-arm, arch: arm64, file: smooth-arm64.exe }
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      FILE: ${{ matrix.file }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo build --release --locked -p smooth-shell
-      - run: target\release\smooth.exe --version
-      - name: It starts on a fresh Windows, without the Visual C++ runtime
-        shell: bash
-        run: "! grep -aqi vcruntime140 target/release/smooth.exe"
+      - name: Check version and runtime, then package the executable
+        run: |
+          test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
+          if grep -aqi vcruntime140 target/release/smooth.exe; then
+            echo "Unexpected Visual C++ runtime dependency"
+            exit 1
+          fi
+          mkdir out
+          cp target/release/smooth.exe "out/$FILE"
+          cd out
+          sha256sum -t "$FILE" > "$FILE.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: smooth-${{ matrix.arch }}
-          path: target/release/smooth.exe
+          path: out
+          if-no-files-found: error
+
+  publish:
+    needs: [version, check, build]
+    if: github.event_name == 'push' && github.repository == 'w5731/smooth'
+    runs-on: ubuntu-latest
+    concurrency: release-${{ needs.version.outputs.tag }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: smooth-*
+          merge-multiple: true
+          path: out
+      - name: Verify both executables
+        working-directory: out
+        run: |
+          cat smooth.exe.sha256 smooth-arm64.exe.sha256 > SHA256SUMS.txt
+          sha256sum --check --strict SHA256SUMS.txt
+      - uses: actions/attest@v4
+        with:
+          subject-path: out/smooth*.exe
+      - name: Publish the tested commit once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git rev-parse --verify --quiet "refs/tags/$TAG" > /dev/null; then
+            # Merging a tagged PR changes the commit ID, even with identical sources.
+            git diff --exit-code --stat "refs/tags/$TAG" "$GITHUB_SHA"
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG already exists"
+            exit 0
+          fi
+          awk -v v="${TAG#v}" '/^## /{on = ($2 == v)} on && !/^## /' FORK_CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            awk -v v="${TAG#v}" 'BEGIN{sub(/-fork\..*/, "", v)} /^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
+          fi
+          grep -q '[^[:space:]]' notes.md || echo "Smooth ${TAG#v}" > notes.md
+          gh release create "$TAG" out/smooth.exe out/smooth-arm64.exe out/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "Smooth ${TAG#v}" --notes-file notes.md

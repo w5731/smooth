@@ -498,12 +498,11 @@ fn for_dialogs() {
 /// Bring a window to the front and give it the keyboard.
 pub fn foreground(w: HWND) {
     unsafe {
-        // Windows grants the right to do so to whoever sent the last input. While some games run it takes no input from
-        // programs; then only the way Alt+Tab goes is open.
+        // Sending the last input can give us the right to switch, but Windows may
+        // still refuse the foreground request. Only then try the way Alt+Tab goes.
         let nothing = [INPUT { r#type: INPUT_MOUSE, ..Default::default() }];
-        if SendInput(&nothing, size_of::<INPUT>() as i32) == 1 {
-            let _ = SetForegroundWindow(w);
-        } else if !SetForegroundWindow(w).as_bool() {
+        let _ = SendInput(&nothing, size_of::<INPUT>() as i32);
+        if !SetForegroundWindow(w).as_bool() {
             SwitchToThisWindow(w, true);
         }
     }
@@ -622,7 +621,7 @@ pub fn account_picture() -> Option<String> {
     ["Image192", "Image208", "Image240", "Image448", "Image96"].into_iter().filter_map(|n| reg_text(HKEY_LOCAL_MACHINE, &key, n)).find(|p| Path::new(p).is_file())
 }
 /// The number of the account, the way the registry writes it.
-fn own_sid() -> Option<String> {
+pub fn own_sid() -> Option<String> {
     use windows::Win32::Security::*;
     unsafe {
         let mut t = HANDLE::default();
