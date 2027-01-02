@@ -131,7 +131,7 @@ fn claude(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome> {
 }
 /// Codex brings a server for programs like editors, which talks through its input and output, one JSON object per line.
 fn codex(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome> {
-    let hello = format!(r#"{{"id":1,"method":"initialize","params":{{"clientInfo":{{"name":"smooth","title":"Smooth","version":"{}"}},"capabilities":null}}}}"#, env!("CARGO_PKG_VERSION"));
+    let hello = format!(r#"{{"id":1,"method":"initialize","params":{{"clientInfo":{{"name":"smooth","title":"Smooth","version":"{}"}},"capabilities":null}}}}"#, smooth_core::release::Version::own());
     let mut answer = None;
     let done = talk(exe, &["app-server"], dir, time, Some(&hello), |line| {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return Next::Listen };
