@@ -104,11 +104,9 @@ fn set_run(path: &Path) -> Done {
 pub fn set_autostart(on: bool) -> Done {
     let _guard = STARTUP.lock().unwrap();
     if !on {
-        match Logon::connect() {
-            Ok(task) => task.remove()?,
-            // The fallback must also be removable with the scheduler offline.
-            Err(_) if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() => {}
-            Err(e) => return Err(e),
+        // Uninstall also comes here on PCs where Task Scheduler has never been available.
+        if let Ok(task) = Logon::connect() {
+            task.remove()?;
         }
         return remove_run();
     }
