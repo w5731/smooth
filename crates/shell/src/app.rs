@@ -69,6 +69,8 @@ pub enum Tick {
     Windows,
     /// Is anything covering a screen?
     Look,
+    /// Explorer may not have a taskbar yet at sign-in.
+    Explorer,
     Cover,
     /// The room for windows has changed.
     Rooms,
@@ -1014,6 +1016,7 @@ impl App {
                 }
                 self.after(Tick::Look, self.pause());
             }
+            Tick::Explorer => self.take_bar(),
             Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
             Tick::Peek => self.peek_now(),
@@ -2135,6 +2138,7 @@ impl App {
             self.failed += 1;
             if self.failed == GIVE_BACK && !self.run.trial {
                 // Nothing to show, so nobody should have to do without the real one.
+                self.cancel(Tick::Explorer);
                 keys::stop();
                 tray::stop();
                 taskbar::give_back(Duration::ZERO);
@@ -2271,9 +2275,19 @@ impl App {
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
         self.take_keys();
+        self.take_bar();
+    }
+
+    fn take_bar(&mut self) {
+        self.cancel(Tick::Explorer);
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         if on && g.replace_taskbar {
+            // Do not create our Shell_TrayWnd or save Explorer's settings before its own tray exists.
+            if taskbar::main_bar() == 0 {
+                self.after(Tick::Explorer, 250);
+                return;
+            }
             taskbar::hide();
             self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.

@@ -246,6 +246,10 @@ pub fn hidden() -> bool {
 }
 pub fn hide() {
     ask(|| {
+        // Explorer may have exited since the request was queued.
+        if main_bar() == 0 {
+            return;
+        }
         let state = (!hidden()).then(state);
         if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
             return;
