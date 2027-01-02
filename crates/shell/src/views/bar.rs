@@ -538,6 +538,9 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
                 Edge::Left => g::RIGHT,
                 Edge::Right => g::LEFT,
             };
+            if ui.st.tray_drag.as_ref().is_some_and(|d| d.to == smooth_core::config::TrayDrop::Arrow) {
+                ui.p.fill(q, 9.0, ui.c.track);
+            }
             ui.p.icon(way, q, 11.0, ui.c.dim);
             ui.spot(q, tr("In the background"), 11.0, Act::Toggle(What::Widget(Island::Tray))).alt = Act::Open(What::Quick(Quick::Tray));
         });

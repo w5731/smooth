@@ -803,6 +803,8 @@ pub enum TrayDrop {
     Pin(Option<String>),
     /// Off the bar.
     Out,
+    /// Unpin on release, keeping the overflow arrow in place during the drag.
+    Arrow,
     /// In a panel, to the place of that one.
     Among(String),
 }

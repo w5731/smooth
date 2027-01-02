@@ -143,6 +143,8 @@ pub enum Tick {
     Rested,
     /// Icons that blinked may have stopped.
     Blinks,
+    /// A removed icon had time to register again.
+    TrayRemoval,
     /// What was plugged in has had time to get its letter.
     Drives,
     Reveal,
@@ -336,6 +338,7 @@ pub struct App {
     /// The app whose message was clicked, and the window that was in front then.
     pub unanswered: Option<(String, isize)>,
     blinks: Blinks<(isize, u32)>,
+    pending_tray: Option<Vec<tray::Icon>>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
     /// Another program's file or text hangs on it, over our windows.
@@ -565,6 +568,7 @@ impl App {
             agents: Default::default(),
             unanswered: None,
             blinks: Default::default(),
+            pending_tray: None,
             hover: None,
             edge: None,
             dropping: false,
@@ -1281,6 +1285,11 @@ impl App {
             Tick::Answer => {
                 if let Some((id, _)) = self.unanswered.take().filter(|u| u.1 == wins::foreground()) {
                     self.bring_any(&id);
+                }
+            }
+            Tick::TrayRemoval => {
+                if let Some(icons) = self.pending_tray.take() {
+                    self.show_tray_icons(icons);
                 }
             }
             Tick::Blinks => {
@@ -2499,6 +2508,8 @@ impl App {
             tray::stop();
             self.tray_hover.end();
             taskbar::give_back(Duration::ZERO);
+            self.cancel(Tick::TrayRemoval);
+            self.pending_tray = None;
             self.st.tray.clear();
             self.st.badges.clear();
             self.st.progress.clear();
@@ -3487,19 +3498,31 @@ impl App {
             icons.insert(format!("tray:{i}"), b);
         }
     }
+    fn show_tray_icons(&mut self, mut v: Vec<tray::Icon>) {
+        // Without words of its own, an icon goes by the name of its program.
+        for i in v.iter_mut().filter(|i| i.available() && i.tip.trim().is_empty()) {
+            i.tip = self.st.app_name(&self.app_behind(i));
+        }
+        let seen = |i: &tray::Icon| self.st.tray.iter().any(|o| (o.hwnd, o.uid) == (i.hwnd, i.uid) && !o.blank());
+        let gone: Vec<_> = v.iter().filter(|i| i.available() && i.blank() && seen(i)).cloned().collect();
+        self.st.tray = v;
+        gone.into_iter().for_each(|i| self.blank(i));
+        self.tray_pictures();
+        self.dirty |= topic::TRAY;
+    }
     fn tray(&mut self, e: tray::Event) {
         match e {
-            tray::Event::Icons(mut v) => {
-                // Without words of its own, an icon goes by the name of its program.
-                for i in v.iter_mut().filter(|i| i.available() && i.tip.trim().is_empty()) {
-                    i.tip = self.st.app_name(&self.app_behind(i));
+            tray::Event::Icons(v) => {
+                // A delete followed by an add can span several frames. Keep the latest snapshot,
+                // but keep the first deadline so a busy tray cannot postpone a real removal.
+                if tray_icon_missing(&self.st.tray, &v) {
+                    self.pending_tray = Some(v);
+                    self.after(Tick::TrayRemoval, 150);
+                } else {
+                    self.pending_tray = None;
+                    self.cancel(Tick::TrayRemoval);
+                    self.show_tray_icons(v);
                 }
-                let seen = |i: &tray::Icon| self.st.tray.iter().any(|o| (o.hwnd, o.uid) == (i.hwnd, i.uid) && !o.blank());
-                let gone: Vec<_> = v.iter().filter(|i| i.available() && i.blank() && seen(i)).cloned().collect();
-                self.st.tray = v;
-                gone.into_iter().for_each(|i| self.blank(i));
-                self.tray_pictures();
-                self.dirty |= topic::TRAY;
             }
             tray::Event::Badges(all) => {
                 self.st.badges = all.into_iter().map(|(w, p)| (w, Bitmap::new(p.w, p.h, p.bgra.clone()))).collect();
@@ -4062,6 +4085,10 @@ fn in_sight<'a>(wins: &'a [wins::Win], behind: &'a [isize]) -> impl Iterator<Ite
     wins.iter().filter(|w| !w.minimized && !behind.contains(&w.hwnd) && !wins::elsewhere(w.hwnd))
 }
 
+fn tray_icon_missing(shown: &[tray::Icon], incoming: &[tray::Icon]) -> bool {
+    shown.iter().any(|old| old.available() && !incoming.iter().any(|i| i.pin_key == old.pin_key && i.available()))
+}
+
 fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BANDS]) -> Option<[f32; os::audio::BANDS]> {
     (listening && playing).then_some(incoming)
 }
@@ -4181,6 +4208,19 @@ fn flash_action(flashing: isize, flashing_root: isize, active: isize, front: isi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tray_icon_can_return_with_a_new_window_before_layout_changes() {
+        let mut chat = tray::Icon::default();
+        chat.pin_key = "chat".into();
+        chat.image = Some(os::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+        let mut other = chat.clone();
+        other.pin_key = "other".into();
+        let shown = [chat.clone(), other.clone()];
+        assert!(tray_icon_missing(&shown, std::slice::from_ref(&other)));
+        chat.hwnd = 42;
+        assert!(!tray_icon_missing(&shown, &[other, chat]));
+    }
 
     /// As Counter-Strike 2 does in exclusive full screen, with the window of Steam behind it.
     #[test]
