@@ -239,7 +239,7 @@ fn all_sessions(e: &IMMDeviceEnumerator) -> Vec<Session> {
         for (c, v, exe) in controls(&d).unwrap_or_default() {
             unsafe {
                 let s = Session { exe, volume: v.GetMasterVolume().unwrap_or(1.0), muted: v.GetMute().is_ok_and(|m| m.as_bool()), playing: c.GetState().is_ok_and(|st| st == AudioSessionStateActive) };
-                match out.iter_mut().find(|o| o.exe.eq_ignore_ascii_case(&s.exe)) {
+                match out.iter_mut().find(|o| same_audio_app(&o.exe, &s.exe)) {
                     Some(o) => {
                         if s.playing && !o.playing {
                             o.volume = s.volume;
