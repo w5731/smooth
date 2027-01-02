@@ -1678,6 +1678,11 @@ impl App {
             }
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
+            Msg::RetryTaskbar => {
+                if self.failed < GIVE_BACK && st.cfg.general.replace_taskbar {
+                    self.after(Tick::Explorer, 250);
+                }
+            }
             Msg::Numbers(n) => {
                 st.numbers = n;
                 self.dirty |= topic::APPS;
@@ -2288,11 +2293,16 @@ impl App {
                 self.after(Tick::Explorer, 250);
                 return;
             }
-            taskbar::hide();
+            let link = self.link.clone();
+            taskbar::hide(move || link.send(Msg::RetryTaskbar));
             self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.
             taskbar::finish(Duration::from_millis(300));
-            tray::start(self.link.post(Msg::Tray));
+            if taskbar::main_bar() != 0 {
+                tray::start(self.link.post(Msg::Tray));
+            } else {
+                self.after(Tick::Explorer, 250);
+            }
         } else if on {
             tray::stop();
             self.tray_hover.end();

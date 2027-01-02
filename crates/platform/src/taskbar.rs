@@ -244,13 +244,19 @@ static RETURNED: AtomicBool = AtomicBool::new(true);
 pub fn hidden() -> bool {
     note().exists()
 }
-pub fn hide() {
-    ask(|| {
-        // Explorer may have exited since the request was queued.
-        if main_bar() == 0 {
+pub fn hide(retry: impl FnOnce() + Send + 'static) {
+    ask(move || {
+        // Explorer can disappear while this job is queued or while we read its settings.
+        let bar = main_bar();
+        if bar == 0 {
+            retry();
             return;
         }
         let state = (!hidden()).then(state);
+        if main_bar() != bar {
+            retry();
+            return;
+        }
         if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
             return;
         }
