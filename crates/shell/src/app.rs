@@ -3494,9 +3494,8 @@ impl App {
                 for i in v.iter_mut().filter(|i| i.available() && i.tip.trim().is_empty()) {
                     i.tip = self.st.app_name(&self.app_behind(i));
                 }
-                let blank = |i: &tray::Icon| i.image.as_ref().is_some_and(|p| p.bgra.iter().all(|b| *b == 0));
-                let seen = |i: &tray::Icon| self.st.tray.iter().any(|o| (o.hwnd, o.uid) == (i.hwnd, i.uid) && !blank(o));
-                let gone: Vec<_> = v.iter().filter(|i| i.available() && blank(i) && seen(i)).cloned().collect();
+                let seen = |i: &tray::Icon| self.st.tray.iter().any(|o| (o.hwnd, o.uid) == (i.hwnd, i.uid) && !o.blank());
+                let gone: Vec<_> = v.iter().filter(|i| i.available() && i.blank() && seen(i)).cloned().collect();
                 self.st.tray = v;
                 gone.into_iter().for_each(|i| self.blank(i));
                 self.tray_pictures();

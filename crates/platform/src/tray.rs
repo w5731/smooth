@@ -37,6 +37,11 @@ impl Icon {
         !self.hidden && !self.of_windows() && self.image.is_some()
     }
 
+    /// The transparent frame of a blinking icon still occupies its slot.
+    pub fn blank(&self) -> bool {
+        self.image.as_ref().is_some_and(|p| p.bgra.iter().all(|b| *b == 0))
+    }
+
     /// Volume, network, battery, notifications and microphone, which Windows itself puts there.
     pub fn of_windows(&self) -> bool {
         // Windows shell notification-area icons share `-23E3-4229-82C1-E41CB67D5B9C`.
@@ -390,11 +395,23 @@ impl Asked {
         *n += more as u8;
         more
     }
-    /// `windows` are all there are; the others are forgotten.
+    /// Forget windows that have gone away. Some icon callbacks aren't in the enumeration.
     fn missing(&mut self, windows: Vec<isize>, icons: &[Icon], who: impl Fn(isize) -> (u32, isize)) -> Vec<isize> {
-        let there: HashSet<isize> = windows.iter().copied().collect();
+        let there: HashSet<isize> = windows.iter().copied().chain(icons.iter().map(|i| i.hwnd)).collect();
         self.0.retain(|w, _| there.contains(w));
         without_icon(windows, icons, who).into_iter().filter(|w| self.again(*w)).collect()
+    }
+
+    /// Explorer may have received the last visible frame of a blinking icon. Retry only
+    /// that callback, subject to the same bound as a missing icon.
+    fn recover_blank(&mut self, ask: &mut Vec<isize>, icons: &[Icon], explorer: u32, pid: impl Fn(isize) -> u32) {
+        for icon in icons.iter().filter(|i| i.available() && i.blank()) {
+            let w = icon.hwnd;
+            let owner = pid(w);
+            if owner != 0 && owner != explorer && owner != std::process::id() && !ask.contains(&w) && self.again(w) {
+                ask.push(w);
+            }
+        }
     }
 }
 
@@ -869,6 +886,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     if back {
                         let more = host.missing();
                         ask = smooth_core::tray_refresh::after_raise(std::mem::take(&mut ask), more);
+                        host.asked.recover_blank(&mut ask, &host.icons, window_pid(bar), window_pid);
                     }
                     (n != host.icons.len()).then(|| (host.post.clone(), host.icons.clone()))
                 });
@@ -1279,19 +1297,51 @@ mod tests {
     }
     #[test]
     fn repeated_recovery_does_not_make_existing_icons_re_register() {
+        let own = std::process::id();
         let owner = |h| match h {
-            41..=43 => 7,
-            50 => 8,
-            60 => 9,
-            _ => std::process::id(),
+            41..=43 => own.wrapping_add(1),
+            50 => own.wrapping_add(2),
+            60 => own.wrapping_add(3),
+            _ => own,
         };
-        let icons = [Icon { hwnd: 42, ..Default::default() }, Icon { hwnd: 43, ..Default::default() }, Icon { hwnd: 60, ..Default::default() }];
+        let image = Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![255; 4] }));
+        let icons = [42, 43, 60].map(|hwnd| Icon { hwnd, image: image.clone(), ..Default::default() });
         let mut asked = Asked::default();
         for _ in 0..TRIES {
             let missing = asked.missing(vec![41, 42, 43, 50, 60], &icons, who(0, owner));
-            assert_eq!(smooth_core::tray_refresh::after_raise(vec![], missing), [50]);
+            let mut ask = smooth_core::tray_refresh::after_raise(vec![], missing);
+            asked.recover_blank(&mut ask, &icons, owner(60), owner);
+            assert_eq!(ask, [50]);
         }
         assert!(asked.missing(vec![41, 42, 43, 50, 60], &icons, who(0, owner)).is_empty());
+    }
+    #[test]
+    fn a_missed_visible_frame_retries_only_the_blank_callback() {
+        let owner = |w| std::process::id().wrapping_add(w as u32);
+        let mut icons = vec![];
+        let send = |icons: &mut Vec<Icon>, what, hwnd, hicon| {
+            let r = Request { hwnd, hicon, ..parse(&wire(what, 7, NIF_ICON.0, "")).unwrap() };
+            apply(icons, &r, |_| Some(Pixels { w: 1, h: 1, bgra: vec![255; 4] }), |_| true, drop);
+        };
+        send(&mut icons, ADD, 42, 1);
+        send(&mut icons, ADD, 43, 1);
+        send(&mut icons, MODIFY, 42, 0);
+        // The next visible frame went only to Explorer. The callback may be absent from owners().
+        let mut asked = Asked::default();
+        let mut pending = vec![42];
+        asked.recover_blank(&mut pending, &icons, owner(60), owner);
+        assert_eq!(pending, [42]);
+        for _ in 0..TRIES {
+            let mut ask = asked.missing(vec![43], &icons, who(owner(60), owner));
+            asked.recover_blank(&mut ask, &icons, owner(60), owner);
+            assert_eq!(ask, [42]);
+        }
+        let mut ask = vec![];
+        asked.recover_blank(&mut ask, &icons, owner(60), owner);
+        assert!(ask.is_empty());
+        send(&mut icons, MODIFY, 42, 1);
+        Asked::default().recover_blank(&mut ask, &icons, owner(60), owner);
+        assert!(ask.is_empty());
     }
     #[test]
     fn nobody_is_asked_for_an_icon_forever() {
