@@ -505,6 +505,8 @@ pub fn here(link: &Link) {
 pub fn calendars(link: &Link, urls: Vec<String>) {
     // Many years of appointments can be longer than other documents.
     const LARGEST: usize = 32 << 20;
+    // A superseded refresh must not modify the cache after a newer one has saved to it.
+    static CACHE: Mutex<()> = Mutex::new(());
     let (link, turn) = (link.clone(), CALENDARS.next());
     thread("calendars", move || {
         let today = Date::of(os::util::local_now());
@@ -522,6 +524,10 @@ pub fn calendars(link: &Link, urls: Vec<String>) {
                 keep.insert(name);
                 match os::web::get_up_to(u, LARGEST) {
                     Ok(t) if ics::whole(&t) => {
+                        let _cache = CACHE.lock().unwrap();
+                        if !CALENDARS.counts(turn) {
+                            return;
+                        }
                         let _ = smooth_core::store::write_atomic(&copy, t.as_bytes());
                         t
                     }
@@ -530,11 +536,17 @@ pub fn calendars(link: &Link, urls: Vec<String>) {
             };
             all.extend(ics::events(&text, today.add(-60), today.add(370), &to_local));
         }
-        // Remove cached copies of calendars that were removed from settings.
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".ics") && !keep.contains(&name) {
-                let _ = std::fs::remove_file(e.path());
+        {
+            let _cache = CACHE.lock().unwrap();
+            if !CALENDARS.counts(turn) {
+                return;
+            }
+            // Remove cached copies of calendars that were removed from settings.
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".ics") && !keep.contains(&name) {
+                    let _ = std::fs::remove_file(e.path());
+                }
             }
         }
         all.sort_by_key(|e| e.start);
