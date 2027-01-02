@@ -149,7 +149,8 @@ impl Memory {
     }
     /// Whether this version is still news. It is only once.
     pub fn tell(&mut self, v: Version) -> bool {
-        let new = Version::parse(&self.told).is_none_or(|t| t < v);
+        // On first switching to this fork, the last notification may be for a newer upstream build.
+        let new = Version::parse(&self.told).is_none_or(|t| t < v || t.3 == 0 && v.3 != 0);
         if new {
             self.told = v.to_string();
         }
@@ -228,6 +229,14 @@ mod tests {
         assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/fursonek/smooth/releases/download/v0.3.0-fork.1/smooth.exe".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/w5731/smooth/releases/download/v0.3.0-fork.1/smooth.exe".into()), None);
         assert_eq!(read(r#"{"message": "Not Found"}"#), None);
+    }
+    #[test]
+    fn upstream_notifications_do_not_hide_the_first_fork_update() {
+        let mut memory = Memory { told: "0.8.0".into(), ..Default::default() };
+        let update = Version(0, 7, 1, 2);
+        assert!(memory.tell(update));
+        assert!(!memory.tell(update));
+        assert!(!memory.tell(Version(0, 7, 1, 1)));
     }
     #[test]
     fn told_once() {
